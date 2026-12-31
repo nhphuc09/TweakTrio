@@ -27,6 +27,8 @@
 - (BOOL)isVisible;
 - (float)brightnessLevel;                                    // SBDisplayBrightnessController
 - (BOOL)setBrightnessLevel:(float)v animated:(BOOL)a;
+- (void)noteValueUpdatesWillBegin;                          // what a brightness slider says before and after a drag
+- (void)noteValueUpdatesDidEnd;
 - (id)currentRoute;                                          // AVAudioSession
 - (NSArray *)outputs;                                        // AVAudioSessionRouteDescription
 - (NSString *)portType;                                      // AVAudioSessionPortDescription
@@ -41,10 +43,12 @@ void rl_when_app_gone(id target, SEL selector, NSUInteger argument);
 // call buttons are, as the phone is held (empty: none), and what to call when that changes.
 extern "C" { __attribute__((weak)) CGRect tt_call_buttons; __attribute__((weak)) void (*tt_call_moved)(void); }
 
+#define BAR_W 48.0
+#define BAR_H 158.0                                         // at 100% sensitivity the level goes exactly as far as the finger
 static struct { double edge, travel; BOOL swap, bar, percent, haptics; } S;
 static double esNumber(const char *key, double lo, double hi) { double v = rl_pref_double(ES, key); return isfinite(v) ? MAX(lo, MIN(hi, v)) : lo; }
 static void esReadSettings(void) {
-    S.edge = esNumber("edge", 10, 80); S.travel = 300 / (esNumber("sensitivity", 30, 300) / 100);
+    S.edge = esNumber("edge", 10, 80); S.travel = BAR_H / (esNumber("sensitivity", 30, 300) / 100);
     S.swap = rl_pref_bool(ES, "swap"); S.bar = rl_pref_bool(ES, "bar"); S.percent = rl_pref_bool(ES, "percent"); S.haptics = rl_pref_bool(ES, "haptics");
 }
 
@@ -55,8 +59,11 @@ static double esLevel(BOOL volume) {
     if (volume) return [esVolume() _effectiveVolume];
     return esBrightness() ? [esBrightness() brightnessLevel] : [UIScreen mainScreen].brightness;
 }
-static void esSetLevel(BOOL volume, double from, double v) {
-    if (volume) [esVolume() changeVolumeByDelta:v <= 0 ? -1 : v >= 1 ? 1 : v - from];
+// The volume has only a way to change it by some amount, counted from what SpringBoard takes for the volume at that moment.
+// The system reports each volume back a little later, so in a quick drag that is an old one: count from it, not from
+// the last step, or the steps lose their way.
+static void esSetLevel(BOOL volume, double v) {
+    if (volume) [esVolume() changeVolumeByDelta:v <= 0 ? -1 : v >= 1 ? 1 : v - [esVolume() _effectiveVolume]];
     else if (esBrightness()) [esBrightness() setBrightnessLevel:v animated:NO];
     else [UIScreen mainScreen].brightness = v;
 }
@@ -71,8 +78,6 @@ static CGPoint esUpright(CGPoint p) { return esTurn == 1 ? CGPointMake(esScreen.
 // One bar of Liquid Glass at each side. All motion is left to the render server: the level is a plain layer whose
 // "position" has an animation of its own (CALayer.actions), so one message per step is enough and the steps in between
 // are drawn at the full rate of the display, however long the way from this app to SpringBoard takes.
-#define BAR_W 48.0
-#define BAR_H 158.0
 typedef struct { __strong UIView *box; __strong CALayer *fill; __strong UIImageView *icon; __strong UILabel *label; int look, number, turn, shows; double pull; BOOL out, leaving; CGPoint at; __strong NSString *route, *glyph; } ESBar;
 static UIWindow *esWindow; static ESBar esBars[2];           // left, right
 static UIImpactFeedbackGenerator *esTap;
@@ -87,7 +92,7 @@ static void esMakeBars(void) {
     esWindow.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;                  // dark glass: the white level shows on white apps too
     esWindow.frame = CGRectMake(0, 0, esScreen.width, esScreen.height);
     Class glass = objc_getClass("UIGlassEffect");
-    CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position"]; move.duration = 0.2;
+    CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position"]; move.duration = 0.12;
     move.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.15 :0.7 :0.3 :1];                  // quick at first: the level stays at the finger
     for (int k = 0; k < 2; k++) {
         ESBar *b = &esBars[k];
@@ -195,11 +200,19 @@ static void esHUDAway(void) {
     esNoHUD = [esVolume() acquireVolumeHUDHiddenAssertionForReason:@"EdgeSlide"];
     [esVolume() hideVolumeHUDIfVisible];
 }
+static void esSettle(BOOL left, int asked) {
+    int mine = esSwipes;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ @try {
+        if (mine != esSwipes) return; double is = esLevel(YES); ESBar *b = &esBars[!left];
+        NSLog(@"[EdgeSlide] volume: asked for %d%%, is %.0f%%", asked, is * 100);
+        if (lround(is * 100) != asked && b->box && b->out && !b->leaving) esShowLevel(b, YES, is);
+    } @catch (NSException *e) { NSLog(@"[EdgeSlide] %@", e); } });
+}
 static void esHUDBack(void) {
     int mine = esSwipes;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ @try { if (mine != esSwipes) return; [esNoHUD invalidate]; esNoHUD = nil; } @catch (NSException *e) { NSLog(@"[EdgeSlide] %@", e); } });
 }
-static BOOL esIsVolume, esLeft; static double esStart, esNow, esDrawn; static int esEnd;
+static BOOL esIsVolume, esLeft; static double esStart, esDrawn, esPeak; static int esEnd, esNow;       // esNow: in whole percent, as shown
 @implementation ESTarget
 - (BOOL)gestureRecognizerShouldBegin:(UIPanGestureRecognizer *)g {
     @try {
@@ -221,27 +234,38 @@ static BOOL esIsVolume, esLeft; static double esStart, esNow, esDrawn; static in
     @try {
         UIGestureRecognizerState state = g.state;
         if (state == UIGestureRecognizerStateBegan) {
-            esStart = esNow = esDrawn = MAX(0, MIN(1, esLevel(esIsVolume))); esEnd = 0; [g setTranslation:CGPointZero inView:g.view];
-            if (esIsVolume) esHUDAway();
+            esStart = esDrawn = MAX(0, MIN(1, esLevel(esIsVolume))); esNow = (int)lround(esStart * 100); esEnd = 0; esPeak = 0; [g setTranslation:CGPointZero inView:g.view];
+            if (esIsVolume) esHUDAway(); else if ([esBrightness() respondsToSelector:@selector(noteValueUpdatesWillBegin)]) [esBrightness() noteValueUpdatesWillBegin];
             if (S.bar) { esMakeBars(); esShowBar(esLeft, esIsVolume, esStart); }
-        } else if (state == UIGestureRecognizerStateChanged) {
-            CGPoint by = esHeldMove([g translationInView:g.view]); double raw = esStart - by.y / S.travel, v = MAX(0, MIN(1, raw)); int end = v <= 0 ? -1 : v >= 1 ? 1 : 0;
-            if (S.bar && (fabs(v - esDrawn) >= 0.004 || (end && v != esDrawn))) { esDrawn = v; esShowLevel(&esBars[!esLeft], esIsVolume, v); }
+            return;
+        }
+        if (state == UIGestureRecognizerStateChanged || state == UIGestureRecognizerStateEnded) {
+            CGPoint by = esHeldMove([g translationInView:g.view]); double raw = esStart - by.y / S.travel, over = raw > 1 ? raw - 1 : raw < 0 ? raw : 0;
+            // past an end: as soon as the finger turns back the level follows it again, without the way it went too far
+            if (esPeak && (esPeak > 0 ? esPeak - over : over - esPeak) * S.travel >= 2) { esStart -= esPeak; raw -= esPeak; over = raw > 1 ? raw - 1 : raw < 0 ? raw : 0; esPeak = 0; }
+            if (fabs(over) > fabs(esPeak)) esPeak = over;
+            double v = MAX(0, MIN(1, raw)); int end = v <= 0 ? -1 : v >= 1 ? 1 : 0, percent = (int)lround(v * 100);
+            if (S.bar && (fabs(v - esDrawn) >= 0.004 || percent != esNow || (end && v != esDrawn))) { esDrawn = v; esShowLevel(&esBars[!esLeft], esIsVolume, v); }
             if (S.bar) esPull(esLeft, raw - v);
-            if (fabs(v - esNow) >= 0.01 || (end && v != esNow)) { esSetLevel(esIsVolume, esNow, v); esNow = v; }     // 1% steps
+            if (percent != esNow) { esNow = percent; esSetLevel(esIsVolume, percent / 100.0); }      // just what the bar says
             if (end != esEnd) { esEnd = end; if (end && S.haptics) { if (!esTap) esTap = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight]; [esTap impactOccurred]; } }
-        } else if (state >= UIGestureRecognizerStateEnded) { NSLog(@"[EdgeSlide] %s %.0f%% -> %.0f%%", esIsVolume ? "volume" : "brightness", esStart * 100, esLevel(esIsVolume) * 100); esHideBar(esLeft); if (esIsVolume) esHUDBack(); }
+        }
+        if (state >= UIGestureRecognizerStateEnded) {
+            if (!esIsVolume && [esBrightness() respondsToSelector:@selector(noteValueUpdatesDidEnd)]) [esBrightness() noteValueUpdatesDidEnd];
+            esHideBar(esLeft); if (esIsVolume) { esHUDBack(); esSettle(esLeft, esNow); }
+        }
     } @catch (NSException *e) { NSLog(@"[EdgeSlide] %@", e); }
 }
 @end
 
 static ESTarget *esTarget; static UIPanGestureRecognizer *esPan;
 %ctor {
-    NSLog(@"[EdgeSlide] 0.2.3"); esReadSettings(); tt_call_moved = esCallMoved; rl_pref_changed(ES, ^{ esReadSettings(); });
+    NSLog(@"[EdgeSlide] 0.2.4"); esReadSettings(); tt_call_moved = esCallMoved; rl_pref_changed(ES, ^{ esReadSettings(); });
     id manager = [objc_getClass("_UISystemGestureManager") sharedInstance];
     if (![manager respondsToSelector:@selector(addGestureRecognizer:toDisplayWithIdentity:)]) { NSLog(@"[EdgeSlide] no system gestures in this iOS"); return; }
     esTarget = [[ESTarget alloc] init]; esPan = [[UIPanGestureRecognizer alloc] initWithTarget:esTarget action:@selector(pan:)]; esPan.delegate = esTarget; esPan.maximumNumberOfTouches = 1;
     [manager addGestureRecognizer:esPan toDisplayWithIdentity:[(id)[UIScreen mainScreen] displayIdentity]];
     rl_when_app_gone(esPan, @selector(setEnabled:), NO);
+    if ([esBrightness() respondsToSelector:@selector(noteValueUpdatesDidEnd)]) rl_when_app_gone(esBrightness(), @selector(noteValueUpdatesDidEnd), 0);      // in the middle of a drag
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ @try { if (S.bar) esMakeBars(); } @catch (NSException *e) { NSLog(@"[EdgeSlide] %@", e); } });   // ready before the first swipe
 }
