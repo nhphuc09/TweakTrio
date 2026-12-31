@@ -27,11 +27,19 @@
 - (BOOL)isVisible;
 - (float)brightnessLevel;                                    // SBDisplayBrightnessController
 - (BOOL)setBrightnessLevel:(float)v animated:(BOOL)a;
+- (id)currentRoute;                                          // AVAudioSession
+- (NSArray *)outputs;                                        // AVAudioSessionRouteDescription
+- (NSString *)portType;                                      // AVAudioSessionPortDescription
+- (NSString *)portName;
 @end
 
 BOOL rl_pref_bool(const char *t, const char *k); double rl_pref_double(const char *t, const char *k);
 void rl_pref_changed(const char *t, void (^b)(void));
 void rl_when_app_gone(id target, SEL selector, NSUInteger argument);
+
+// Shared by EdgeSlide and SideCall, whichever of the two is there (weak: defined in both, one in the app): where the
+// call buttons are, as the phone is held (empty: none), and what to call when that changes.
+extern "C" { __attribute__((weak)) CGRect tt_call_buttons; __attribute__((weak)) void (*tt_call_moved)(void); }
 
 static struct { double edge, travel; BOOL swap, bar, percent, haptics; } S;
 static double esNumber(const char *key, double lo, double hi) { double v = rl_pref_double(ES, key); return isfinite(v) ? MAX(lo, MIN(hi, v)) : lo; }
@@ -64,8 +72,8 @@ static CGPoint esUpright(CGPoint p) { return esTurn == 1 ? CGPointMake(esScreen.
 // "position" has an animation of its own (CALayer.actions), so one message per step is enough and the steps in between
 // are drawn at the full rate of the display, however long the way from this app to SpringBoard takes.
 #define BAR_W 48.0
-#define BAR_H 184.0
-typedef struct { __strong UIView *box; __strong CALayer *fill; __strong UIImageView *icon; __strong UILabel *label; int look, number, turn, shows; double pull; BOOL out; } ESBar;
+#define BAR_H 158.0
+typedef struct { __strong UIView *box; __strong CALayer *fill; __strong UIImageView *icon; __strong UILabel *label; int look, number, turn, shows; double pull; BOOL out, leaving; CGPoint at; __strong NSString *route, *glyph; } ESBar;
 static UIWindow *esWindow; static ESBar esBars[2];           // left, right
 static UIImpactFeedbackGenerator *esTap;
 static void esSpring(double seconds, double damping, void (^change)(void)) {
@@ -90,26 +98,61 @@ static void esMakeBars(void) {
         [box.contentView.layer addSublayer:fill];
         b->icon = [[UIImageView alloc] initWithFrame:CGRectMake((BAR_W - 25) / 2, BAR_H - 41, 25, 25)]; b->icon.contentMode = UIViewContentModeScaleAspectFit; [box.contentView addSubview:b->icon];
         b->label = [[UILabel alloc] initWithFrame:CGRectMake(0, 14, BAR_W, 18)]; b->label.textAlignment = NSTextAlignmentCenter; b->label.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold]; [box.contentView addSubview:b->label];
-        [esWindow addSubview:box]; b->box = box; b->fill = fill; b->look = 0; b->number = -1; b->turn = 99; b->pull = 0; b->out = NO;
+        [esWindow addSubview:box]; b->box = box; b->fill = fill; b->look = -1; b->number = -1; b->turn = 99; b->pull = 0; b->out = NO; b->route = nil; b->glyph = nil;
     }
     esWindow.hidden = NO; rl_when_app_gone(esWindow, @selector(setHidden:), YES);
+}
+static NSString *esRouteOverride;                           // for the simulator, which has only the speaker
+static NSString *esRouteSymbol(void) {
+    if (esRouteOverride) return esRouteOverride.length ? esRouteOverride : nil;
+    @try {
+        id session = [objc_getClass("AVAudioSession") sharedInstance]; if (!session) return nil;
+        for (id out in [[session currentRoute] outputs]) {
+            NSString *type = [out portType], *name = [out portName];
+            if ([type isEqualToString:@"Speaker"] || [type isEqualToString:@"Receiver"]) return nil;
+            if ([type isEqualToString:@"Headphones"] || [type isEqualToString:@"LineOut"]) return @"headphones";
+            if ([type isEqualToString:@"CarAudio"]) return @"car.fill";
+            if ([type isEqualToString:@"AirPlay"]) return @"airplayaudio";
+            if ([type hasPrefix:@"HDMI"] || [type hasPrefix:@"USB"]) return @"tv.fill";
+            if ([type hasPrefix:@"Bluetooth"]) {
+                if ([name containsString:@"AirPods Max"]) return @"airpods.max";
+                if ([name containsString:@"AirPods Pro"]) return @"airpods.pro";
+                if ([name containsString:@"AirPods"]) return @"airpods";
+                return @"headphones";
+            }
+        }
+    } @catch (NSException *e) { NSLog(@"[EdgeSlide] %@", e); }
+    return nil;
 }
 static UIColor *esInk(BOOL onWhite) { return onWhite ? [UIColor colorWithWhite:0.35 alpha:1] : [UIColor whiteColor]; }
 static void esShowLevel(ESBar *b, BOOL volume, double v) {
     b->fill.position = CGPointMake(BAR_W / 2, BAR_H * (1.5 - v));
     int number = S.percent ? (int)lround(v * 100) : -1;
     if (number != b->number) { b->label.text = number < 0 ? @"" : [NSString stringWithFormat:@"%d%%", number]; b->number = number; }
-    // what is drawn on the white level is grey, what is on the glass is white
-    int icon = volume ? (v <= 0 ? 1 : v < 0.34 ? 2 : v < 0.67 ? 3 : 4) : (v < 0.5 ? 5 : 6), look = icon * 4 + (v * BAR_H > 28) * 2 + (v * BAR_H > BAR_H - 23), was = b->look; if (look == was) return;
-    if (icon != was / 4) { NSArray *names = @[@"speaker.slash.fill", @"speaker.wave.1.fill", @"speaker.wave.2.fill", @"speaker.wave.3.fill", @"sun.min.fill", @"sun.max.fill"]; b->icon.image = [UIImage systemImageNamed:names[icon - 1]]; }
-    if (!was || ((look ^ was) & 2)) b->icon.tintColor = esInk((look & 2) != 0);
-    if (!was || ((look ^ was) & 1)) b->label.textColor = esInk(look & 1);
-    b->look = look;
+    // the glyph: brightness by level, volume by the output route (headphones, Bluetooth, ...) or by level at the speaker
+    NSString *sym = !volume ? (v < 0.5 ? @"sun.min.fill" : @"sun.max.fill")
+                  : b->route ? b->route
+                  : v <= 0 ? @"speaker.slash.fill" : v < 0.34 ? @"speaker.wave.1.fill" : v < 0.67 ? @"speaker.wave.2.fill" : @"speaker.wave.3.fill";
+    if (![sym isEqualToString:b->glyph]) { b->icon.image = [UIImage systemImageNamed:sym]; b->glyph = sym; }
+    // what is drawn over the white level is grey, what is over the glass is white
+    int look = (v * BAR_H > 28) * 2 + (v * BAR_H > BAR_H - 23); if (look == b->look) return;
+    b->icon.tintColor = esInk((look & 2) != 0); b->label.textColor = esInk(look & 1); b->look = look;
 }
-static CGPoint esPlace(BOOL left, BOOL out) {               // in the middle of the bar; out: just beyond the edge of the screen
-    double w = esTurn ? esScreen.height : esScreen.width, h = esTurn ? esScreen.width : esScreen.height, x = out ? -BAR_W : (esTurn ? 64 : 16) + BAR_W / 2;
-    return esUpright(CGPointMake(left ? x : w - x, h * (esTurn ? 0.5 : 0.36)));
+// The middle of the bar as the phone is held. The buttons of a call that comes in (SideCall) come first: the bar goes
+// above or below them, whichever is nearer and has room, else beside them.
+#define CALL_GAP 20.0                                        // more than a pulled bar grows
+static CGPoint esRoom(BOOL left) {
+    double w = esTurn ? esScreen.height : esScreen.width, h = esTurn ? esScreen.width : esScreen.height, x = (esTurn ? 64 : 16) + BAR_W / 2, y = h * (esTurn ? 0.5 : 0.36);
+    CGPoint at = CGPointMake(left ? x : w - x, y); CGRect call = tt_call_buttons;
+    if (call.size.width <= 0 || !CGRectIntersectsRect(CGRectMake(at.x - BAR_W / 2, y - BAR_H / 2, BAR_W, BAR_H), CGRectInset(call, -4, -CALL_GAP))) return at;
+    double above = CGRectGetMinY(call) - CALL_GAP - BAR_H / 2, below = CGRectGetMaxY(call) + CALL_GAP + BAR_H / 2;
+    BOOL roomAbove = above - BAR_H / 2 >= (esTurn ? 12 : 62), roomBelow = below + BAR_H / 2 <= h - 34;
+    if (roomAbove && (!roomBelow || y - above <= below - y)) at.y = above;
+    else if (roomBelow) at.y = below;
+    else at.x = left ? CGRectGetMaxX(call) + CALL_GAP + BAR_W / 2 : CGRectGetMinX(call) - CALL_GAP - BAR_W / 2;
+    return at;
 }
+static CGPoint esAway(BOOL left, CGPoint at) { return esUpright(CGPointMake(left ? -BAR_W : (esTurn ? esScreen.height : esScreen.width) + BAR_W, at.y)); }     // just beyond the edge of the screen
 // Pulled on beyond 0 or 100% the glass gets longer and thinner, like the volume bar of iOS.
 static CGAffineTransform esShape(double pull) {
     double k = 0.09 * (1 - exp(-3 * fabs(pull))); CGAffineTransform t = CGAffineTransformMakeRotation(esTurn * M_PI_2);
@@ -117,9 +160,16 @@ static CGAffineTransform esShape(double pull) {
 }
 static void esShowBar(BOOL left, BOOL volume, double v) {
     ESBar *b = &esBars[!left]; if (!b->box) return;
-    b->shows++; b->pull = 0;
-    if (!b->out || b->turn != esTurn) { b->turn = esTurn; b->box.transform = esShape(0); b->box.center = esPlace(left, YES); b->box.hidden = NO; }
-    esShowLevel(b, volume, v); b->out = YES; CGPoint to = esPlace(left, NO); UIView *box = b->box; esSpring(0.42, 0.78, ^{ box.center = to; });
+    b->shows++; b->pull = 0; b->leaving = NO; b->at = esRoom(left); b->route = volume ? esRouteSymbol() : nil; b->glyph = nil; b->look = -1;
+    if (!b->out || b->turn != esTurn) { b->turn = esTurn; b->box.transform = esShape(0); b->box.center = esAway(left, b->at); b->box.hidden = NO; }
+    esShowLevel(b, volume, v); b->out = YES; CGPoint to = esUpright(b->at); UIView *box = b->box; esSpring(0.42, 0.78, ^{ box.center = to; });
+}
+static void esCallMoved(void) {                             // the buttons of a call came out, or went to the other side: a bar in their way moves
+    for (int k = 0; k < 2; k++) {
+        ESBar *b = &esBars[k]; if (!b->box || !b->out || b->leaving || b->turn != esTurn || tt_call_buttons.size.width <= 0) continue;
+        CGPoint at = esRoom(!k); if (CGPointEqualToPoint(at, b->at)) continue;
+        b->at = at; CGPoint to = esUpright(at); UIView *box = b->box; esSpring(0.35, 0.85, ^{ box.center = to; });
+    }
 }
 static void esPull(BOOL left, double pull) {
     ESBar *b = &esBars[!left]; if (!b->box || fabs(pull - b->pull) < 0.02) return;
@@ -127,9 +177,9 @@ static void esPull(BOOL left, double pull) {
 }
 static void esHideBar(BOOL left) {
     ESBar *b = &esBars[!left]; if (!b->box || !b->out) return;
-    int mine = ++b->shows; UIView *box = b->box; CGAffineTransform rest = esShape(0); CGPoint away = esPlace(left, YES);
+    int mine = ++b->shows; UIView *box = b->box; CGAffineTransform rest = esShape(0); int turn = esTurn;
     if (b->pull) { b->pull = 0; esSpring(0.45, 0.55, ^{ box.transform = rest; }); }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ if (mine != b->shows) return; esSpring(0.4, 1, ^{ box.center = away; }); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ if (mine != b->shows) return; b->leaving = YES; int now = esTurn; esTurn = turn; CGPoint away = esAway(left, b->at); esTurn = now; esSpring(0.4, 1, ^{ box.center = away; }); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ if (mine != b->shows) return; box.hidden = YES; b->out = NO; });
 }
 
@@ -162,6 +212,7 @@ static BOOL esIsVolume, esLeft; static double esStart, esNow, esDrawn; static in
         if (fabs(by.y) < 1.5 * fabs(by.x)) return NO;                                  // across: back, pages, ...
         if (at.y < h * 0.1 || at.y > h * 0.92) return NO;                               // Notification Center, Control Center, home
         if (at.x > S.edge && at.x < w - S.edge) return NO;
+        if (tt_call_buttons.size.width > 0 && CGRectContainsPoint(CGRectInset(tt_call_buttons, -10, -6), at)) return NO;       // a finger on the buttons of a call
         if ([[objc_getClass("SBControlCenterCoordinator") sharedInstanceIfExists] isVisible]) return NO;      // its own sliders are for that
         esLeft = at.x <= S.edge; esIsVolume = esLeft != S.swap; return YES;
     } @catch (NSException *e) { NSLog(@"[EdgeSlide] %@", e); return NO; }
@@ -186,7 +237,7 @@ static BOOL esIsVolume, esLeft; static double esStart, esNow, esDrawn; static in
 
 static ESTarget *esTarget; static UIPanGestureRecognizer *esPan;
 %ctor {
-    NSLog(@"[EdgeSlide] 0.2.0"); esReadSettings(); rl_pref_changed(ES, ^{ esReadSettings(); });
+    NSLog(@"[EdgeSlide] 0.2.3"); esReadSettings(); tt_call_moved = esCallMoved; rl_pref_changed(ES, ^{ esReadSettings(); });
     id manager = [objc_getClass("_UISystemGestureManager") sharedInstance];
     if (![manager respondsToSelector:@selector(addGestureRecognizer:toDisplayWithIdentity:)]) { NSLog(@"[EdgeSlide] no system gestures in this iOS"); return; }
     esTarget = [[ESTarget alloc] init]; esPan = [[UIPanGestureRecognizer alloc] initWithTarget:esTarget action:@selector(pan:)]; esPan.delegate = esTarget; esPan.maximumNumberOfTouches = 1;

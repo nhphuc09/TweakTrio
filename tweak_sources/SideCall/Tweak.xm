@@ -35,6 +35,10 @@ BOOL rl_pref_bool(const char *t, const char *k); double rl_pref_double(const cha
 void rl_pref_changed(const char *t, void (^b)(void));
 void rl_when_app_gone(id target, SEL selector, NSUInteger argument);
 
+// Shared by EdgeSlide and SideCall, whichever of the two is there (weak: defined in both, one in the app): where the
+// call buttons are, as the phone is held (empty: none), and what to call when that changes.
+extern "C" { __attribute__((weak)) CGRect tt_call_buttons; __attribute__((weak)) void (*tt_call_moved)(void); }
+
 static struct { int side; double height, size; BOOL lock; } S;                      // side: 0 where the finger is, 1 left, 2 right
 static double scNumber(const char *key, double lo, double hi) { double v = rl_pref_double(SC, key); return isfinite(v) ? MAX(lo, MIN(hi, v)) : lo; }
 static void scReadSettings(void) {
@@ -105,19 +109,24 @@ static void scSlip(void) {                                  // back into its edg
     UIWindow *w = scWindow; CGPoint away = scPlace(scAtRight, YES); CGAffineTransform small = scShape(0.5);
     [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn animations:^{ w.center = away; w.transform = small; } completion:nil];
 }
+static void scTell(BOOL out) {                               // EdgeSlide keeps its bars off this place
+    CGPoint c = scHeld(scPlace(scAtRight, NO));
+    tt_call_buttons = out ? CGRectMake(c.x - BOX_W * S.size / 2, c.y - BOX_H * S.size / 2, BOX_W * S.size, BOX_H * S.size) : CGRectZero;
+    if (tt_call_moved) tt_call_moved();
+}
 static void scShow(BOOL video) {
     scMake(); if (!scWindow) return;
     scLook(); if (scOut && scAtRight == scRight && scAtTurn == scTurn) return;
     BOOL across = scOut && scAtTurn == scTurn; int mine = ++scShows; scMoved = CFAbsoluteTimeGetCurrent();
     if (!scOut) [scAccept setImage:scSymbol(video ? @"video.fill" : @"phone.fill") forState:UIControlStateNormal];
     if (across) scSlip();                                    // the other side: into this edge, then out of that one
-    scOut = YES; scAtRight = scRight; scAtTurn = scTurn;
+    scOut = YES; scAtRight = scRight; scAtTurn = scTurn; scTell(YES);
     if (!across) { scPop(); return; }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 190 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ if (mine == scShows) scPop(); });
 }
 static void scHide(void) {
     if (!scOut) return;
-    scOut = NO; int mine = ++scShows; UIWindow *w = scWindow; scSlip();
+    scOut = NO; scTell(NO); int mine = ++scShows; UIWindow *w = scWindow; scSlip();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ if (mine == scShows) w.hidden = YES; });
 }
 
@@ -171,7 +180,7 @@ static void scAsk(void) { dispatch_async(dispatch_get_main_queue(), ^{ @try { sc
 
 static BOOL scTry;
 %ctor {
-    NSLog(@"[SideCall] 0.1.0"); scReadSettings(); scTry = rl_pref_bool(SC, "try");
+    NSLog(@"[SideCall] 0.1.1"); scReadSettings(); scTry = rl_pref_bool(SC, "try");
     scScreen = [UIScreen mainScreen].bounds.size; if (scScreen.width > scScreen.height) scScreen = CGSizeMake(scScreen.height, scScreen.width);
     %init; scWatchTouches();
     rl_pref_changed(SC, ^{ @try {
